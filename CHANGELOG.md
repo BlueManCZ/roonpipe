@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.16] - 2026-11-30
+
+### Fixed
+
+- The current track no longer disappears after a resume from suspend. Roon re-announces the
+  zone before it has restored the zone's saved state and never sends a follow-up update, which
+  left MPRIS and `now_playing` reporting "stopped" with no metadata until playback was resumed.
+  The daemon now re-fetches the zone when the queue has items but the zone has no track.
+- Track notifications replace the previous one again, using the ID assigned by the
+  notification server.
+
 ## [1.0.15] - 2026-11-14
 
 ### Fixed

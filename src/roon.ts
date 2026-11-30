@@ -57,8 +57,9 @@ function applyQueueChanges(changes: any[]) {
 
 // (Re)subscribe to the queue of the active zone. No-op if already subscribed to
 // the same zone; tears down the previous subscription when the zone changes so
-// the cached queue always reflects whatever is currently playing.
-function subscribeQueue(core: any, targetZone: any) {
+// the cached queue always reflects whatever is currently playing. ``onUpdated``
+// runs after every update to the cached queue.
+function subscribeQueue(core: any, targetZone: any, onUpdated?: () => void) {
     const transport = core?.services?.RoonApiTransport;
     if (!transport || !targetZone) return;
     if (queueSub && queueZoneId === targetZone.zone_id) return;
@@ -75,13 +76,20 @@ function subscribeQueue(core: any, targetZone: any) {
     queueSub = transport.subscribe_queue(targetZone, QUEUE_MAX_ITEMS, (cmd: any, data: any) => {
         if (cmd === "Subscribed") {
             queue = data.items || [];
+            onUpdated?.();
         } else if (cmd === "Changed" && data.changes) {
             applyQueueChanges(data.changes);
+            onUpdated?.();
         } else if (cmd === "Unsubscribed") {
             queue = [];
         }
     });
 }
+
+// How often to re-ask Roon for a zone whose track is missing (see
+// ``refreshZone`` in ``initRoon``) before giving up until the next queue update.
+const ZONE_REFRESH_MAX_ATTEMPTS = 3;
+const ZONE_REFRESH_RETRY_MS = 1_000;
 
 // Roon's pairing handshake is silent: until the extension is enabled in
 // Roon → Settings → Extensions, ``core_paired`` never fires and the daemon
@@ -227,7 +235,7 @@ export function initRoon(callbacks: RoonCallbacks) {
     const roon = new RoonApi({
         extension_id: "com.bluemancz.roonpipe",
         display_name: "RoonPipe",
-        display_version: "1.0.15",
+        display_version: "1.0.16",
         publisher: "BlueManCZ",
         email: "your@email.com",
         website: "https://github.com/bluemancz/roonpipe",
@@ -240,7 +248,47 @@ export function initRoon(callbacks: RoonCallbacks) {
             // bound to whatever zone is now active.
             const emitZoneChanged = (z: any) => {
                 callbacks.onZoneChanged(z, core);
-                subscribeQueue(core, z);
+                subscribeQueue(core, z, onQueueUpdated);
+            };
+
+            // Roon can announce a zone before it has loaded the zone's saved
+            // state. After a resume from suspend it sends ``zones_added`` as
+            // "stopped" with no ``now_playing``, then restores the paused track
+            // without ever sending ``zones_changed`` — only the queue update
+            // arrives. A queue with items on a zone with no track means our
+            // snapshot is stale, so fetch the zones again.
+            let zoneRefreshInFlight = false;
+            const refreshZone = (attempt = 1) => {
+                // Never send on a closed connection (see ``resetQueue``).
+                if (coreInstance !== core || !isCoreConnected(core)) {
+                    zoneRefreshInFlight = false;
+                    return;
+                }
+                zoneRefreshInFlight = true;
+                transport.get_zones((err: any, body: any) => {
+                    if (coreInstance !== core) return;
+                    // A regular zone update may have filled it in meanwhile.
+                    if (!zone || zone.now_playing) {
+                        zoneRefreshInFlight = false;
+                        return;
+                    }
+                    const fresh = err
+                        ? null
+                        : body?.zones?.find((z: any) => z.zone_id === zone.zone_id);
+                    if (fresh?.now_playing) {
+                        zoneRefreshInFlight = false;
+                        zone = fresh;
+                        emitZoneChanged(zone);
+                    } else if (attempt < ZONE_REFRESH_MAX_ATTEMPTS) {
+                        setTimeout(() => refreshZone(attempt + 1), ZONE_REFRESH_RETRY_MS).unref();
+                    } else {
+                        zoneRefreshInFlight = false;
+                    }
+                });
+            };
+            const onQueueUpdated = () => {
+                if (zoneRefreshInFlight || !zone || zone.now_playing || queue.length === 0) return;
+                refreshZone();
             };
 
             transport.subscribe_zones((cmd: any, data: any) => {
